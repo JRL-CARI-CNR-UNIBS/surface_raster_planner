@@ -12,6 +12,8 @@
 #include <sstream>
 #include <vector>
 
+#include <rclcpp/version.h>
+
 #include <pcl/PolygonMesh.h>
 #include <pcl/conversions.h>
 #include <pcl/io/vtk_lib_io.h>
@@ -27,6 +29,14 @@ using std::placeholders::_2;
 
 namespace
 {
+// Humble's create_service() only takes rmw_qos_profile_t; Jazzy (rclcpp 28+) takes rclcpp::QoS
+// and deprecates the rmw overload.
+#if RCLCPP_VERSION_MAJOR >= 28
+rclcpp::QoS serviceQoS() {return rclcpp::ServicesQoS();}
+#else
+const rmw_qos_profile_t & serviceQoS() {return rmw_qos_profile_services_default;}
+#endif
+
 
 std_msgs::msg::ColorRGBA rgba(double r, double g, double b, double a = 1.0)
 {
@@ -130,15 +140,15 @@ RasterPlannerNode::RasterPlannerNode(const rclcpp::NodeOptions & options)
   load_topic_srv_ = create_service<Trigger>(
     "~/load_mesh_from_topic",
     std::bind(&RasterPlannerNode::loadFromTopicCallback, this, _1, _2),
-    rclcpp::ServicesQoS(), srv_group_);
+    serviceQoS(), srv_group_);
   load_file_srv_ = create_service<LoadMesh>(
     "~/load_mesh_from_file",
     std::bind(&RasterPlannerNode::loadFromFileCallback, this, _1, _2),
-    rclcpp::ServicesQoS(), srv_group_);
+    serviceQoS(), srv_group_);
   compute_srv_ = create_service<ComputeTrajectory>(
     "~/compute_trajectory",
     std::bind(&RasterPlannerNode::computeTrajectoryCallback, this, _1, _2),
-    rclcpp::ServicesQoS(), srv_group_);
+    serviceQoS(), srv_group_);
 
   RCLCPP_INFO(
     get_logger(), "raster_planner_node ready: mesh topic '%s'", mesh_sub_->get_topic_name());
@@ -217,7 +227,8 @@ bool RasterPlannerNode::setMesh(
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ss.precision(3);
     ss << "Mesh loaded in frame '" << frame_id << "': " << planner_.mesh().vertices.size()
-       << " vertices, " << planner_.mesh().triangles.size() << " triangles, local box "
+       << " vertices, " << planner_.mesh().triangles.size() << " triangles, "
+       << planner_.boundaryEdges() << " boundary edges, local box "
        << box.sizes().x() << " x " << box.sizes().y() << " x " << box.sizes().z()
        << " m, e1 = [" << R.col(0).transpose() << "], e3 = [" << R.col(2).transpose()
        << "], eigenvalues [" << ev.transpose() << "] (" << ms << " ms)";
@@ -295,10 +306,16 @@ void RasterPlannerNode::computeTrajectoryCallback(
   bool ok;
   {
     std::lock_guard<std::mutex> lock(planner_mutex_);
-    ok = planner_.compute(req->row_step, req->keep_tool_orientation, options, result, error);
+    RasterRequest request;
+    request.row_step = req->row_step;
+    request.keep_tool_orientation = req->keep_tool_orientation;
+    request.row_angle = req->row_angle;
+    request.edge_margin = req->edge_margin;
+    ok = planner_.compute(request, options, result, error);
     frame = mesh_frame_;
   }
   res->discarded_points = result.discarded_points;
+  res->edge_discarded_points = result.edge_discarded_points;
   if (!ok) {
     res->success = false;
     res->message = "compute_trajectory failed: " + error;
@@ -326,6 +343,9 @@ void RasterPlannerNode::computeTrajectoryCallback(
   ss << result.poses.size() << " poses in " << segments.size() << " segments ("
      << result.rows << " rows, " << result.raster_points << " rays, " << result.discarded_points
      << " discarded points";
+  if (req->edge_margin > 0.0) {
+    ss << ", " << result.edge_discarded_points << " points within edge_margin";
+  }
   if (result.removed_poses > 0) {
     ss << ", " << result.removed_poses << " poses removed in segments shorter than "
        << options.min_segment_poses;
